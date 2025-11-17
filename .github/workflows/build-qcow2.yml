@@ -1,0 +1,113 @@
+name: qcow2-rust-kernel
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build-image:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install QEMU & tools
+        run: |
+          sudo apt update
+          sudo apt install -y qemu-utils qemu-system-x86 cloud-image-utils libguestfs-tools
+
+      - name: Download Debian Cloud Image
+        run: |
+          export VM_IMAGE=debian-12-nocloud-amd64.qcow2
+          wget "https://cdimage.debian.org/images/cloud/bookworm/latest/${VM_IMAGE}"
+          qemu-img resize ${VM_IMAGE} +32G
+
+      - name: Create cloud-init config
+        run: |
+          mkdir seed
+          cat > seed/user-data <<EOF
+          #cloud-config
+          package_upgrade: true
+          packages:
+            - build-essential
+            - libssl-dev
+            - python3
+            - flex
+            - bison
+            - bc
+            - libncurses-dev
+            - gawk
+            - openssl
+            - libelf-dev
+            - libudev-dev
+            - libpci-dev
+            - libiberty-dev
+            - autoconf
+            - llvm
+            - clang
+            - lld
+            - git
+            - cloud-guest-utils
+            - openssh-server
+
+          ssh_pwauth: true
+          disable_root: false
+          chpasswd:
+            list: |
+              root:root
+            expire: False
+
+          runcmd:
+            - growpart /dev/sda 1
+            - resize2fs /dev/sda1
+
+            # Install Rust
+            - curl https://sh.rustup.rs -sSf | bash -s -- -y
+            - source /root/.cargo/env
+            - rustup install 1.85.1
+            - rustup default 1.85.1
+            - rustup component add rust-src llvm-tools-preview
+            - cargo install --locked bindgen-cli
+
+            # Build Kernel
+            - cd /root
+            - wget https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.14.tar.xz
+            - tar xf linux-6.14.tar.xz
+            - cd linux-6.14
+            - make LLVM=1 defconfig
+            - sed -i 's/# CONFIG_RUST is not set/CONFIG_RUST=y/' .config
+            - make LLVM=1 -j$(nproc)
+            - make LLVM=1 modules_install
+            - make LLVM=1 install
+
+            - systemctl enable ssh
+
+            - shutdown -h now
+          EOF
+
+          cat > seed/meta-data <<EOF
+          instance-id: rust-kernel-vm
+          local-hostname: rustvm
+          EOF
+
+          cloud-localds seed.img seed/user-data seed/meta-data
+
+      - name: Boot VM and let cloud-init run
+        timeout-minutes: 90
+        run: |
+          qemu-system-x86_64 \
+            -m 8G \
+            -smp 8 \
+            -drive file=debian-12-nocloud-amd64.qcow2,if=virtio \
+            -drive file=seed.img,format=raw,if=virtio \
+            -nographic \
+            -serial mon:stdio
+
+      - name: Upload final qcow2
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-kernel-qcow2
+          path: debian-12-nocloud-amd64.qcow2
+          
